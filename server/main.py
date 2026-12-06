@@ -1459,7 +1459,7 @@ async def generate_caption_endpoint(request: PostRequest):
 
 
 @main_app.post("/generate-captions-batch")
-async def generate_captions_batch(request: BatchRequest, authorization: Optional[str] = Header(None)):
+async def generate_captions_batch(request: BatchRequest, current_user = Depends(get_current_user_dependency)):
     """Generate multiple captions only (for advanced mode)"""
     try:
         print(f"📝 Batch captions request: description='{request.description}', num_posts={request.num_posts}, provider='{request.caption_provider}'")
@@ -1486,17 +1486,8 @@ async def generate_captions_batch(request: BatchRequest, authorization: Optional
                 else:
                     varied_description = description
                 
-                # Try to get user_id from authorization header if available
-                user_id = None
-                if authorization and authorization.startswith('Bearer '):
-                    try:
-                        token = authorization.replace('Bearer ', '')
-                        current_user = await auth_service.get_current_user(token)
-                        user_id = str(current_user.id) if current_user and hasattr(current_user, 'id') else None
-                        print(f"🔍 Caption generation - user_id: {user_id}")
-                    except Exception as e:
-                        print(f"Failed to get user from token: {e}")
-                        user_id = None
+                # Authenticated caller (login required for this endpoint)
+                user_id = str(current_user.id)
                 caption = generate_caption(varied_description, request.caption_provider, user_id)
                 captions.append(caption)
                 
@@ -1779,7 +1770,8 @@ async def generate_batch(request: BatchRequest, current_user = Depends(get_curre
                 description=description,
                 num_posts=request.num_posts,
                 days_duration=request.days,
-                created_by=str(current_user.id)
+                created_by=str(current_user.id),
+                user_id=str(current_user.id)
             )
             print(f"Created batch operation with ID: {batch_id}")
         except Exception as db_error:
@@ -1962,7 +1954,7 @@ async def generate_batch(request: BatchRequest, current_user = Depends(get_curre
 
 
 @main_app.post("/api/batch/create")
-async def create_batch_only(request: BatchRequest):
+async def create_batch_only(request: BatchRequest, current_user = Depends(get_current_user_dependency)):
     """Create a batch operation without generating posts (for advanced mode)"""
     try:
         description = (request.description or "").strip()
@@ -1986,7 +1978,8 @@ async def create_batch_only(request: BatchRequest):
             description=description,
             num_posts=request.num_posts,
             days_duration=request.days,
-            created_by="api_user"
+            created_by=str(current_user.id),
+            user_id=str(current_user.id)
         )
         
         return {"success": True, "batch_id": batch_id}
@@ -2138,8 +2131,13 @@ def _record_to_dict(record):
 
 @main_app.put("/api/posts/{post_id}")
 async def update_post(post_id: str, update_data: dict, current_user = Depends(get_current_user_dependency)):
-    """Update a post in database and sync calendar events"""
+    """Update a post in database and sync calendar events (owner only)"""
     try:
+        # Ownership check first: only the post's owner may update it.
+        owned_post = await db_service.get_post_by_id(post_id, user_id=str(current_user.id))
+        if not owned_post:
+            raise HTTPException(status_code=404, detail="Post not found")
+
         print(f"🔍 Update post called: post_id={post_id}, update_data={update_data}")
         print(f"🔍 Current user: {current_user.id if current_user else 'None'}")
         # Update post in database
@@ -2396,10 +2394,12 @@ async def update_post(post_id: str, update_data: dict, current_user = Depends(ge
 
         print(f"✅ Update successful for post {post_id}")
         return {
-            "success": True, 
+            "success": True,
             "message": "Post updated successfully",
             "post": updated_post
         }
+    except HTTPException:
+        raise
     except Exception as e:
         import traceback
         error_trace = traceback.format_exc()
@@ -2408,10 +2408,10 @@ async def update_post(post_id: str, update_data: dict, current_user = Depends(ge
         return {"success": False, "error": str(e), "traceback": error_trace}
 
 @main_app.get("/api/posts/{post_id}")
-async def get_post_by_id(post_id: str):
-    """Get a specific post by ID"""
+async def get_post_by_id(post_id: str, current_user = Depends(get_current_user_dependency)):
+    """Get a specific post by ID (owner only; 404 for other users' posts)"""
     try:
-        post = await db_service.get_post_by_id(post_id)
+        post = await db_service.get_post_by_id(post_id, user_id=str(current_user.id))
         if not post:
             raise HTTPException(status_code=404, detail="Post not found")
         return {"success": True, "post": post}
@@ -2421,27 +2421,13 @@ async def get_post_by_id(post_id: str):
         return {"success": False, "error": str(e)}
 
 @main_app.delete("/api/posts/{post_id}")
-async def delete_post(post_id: str):
-    """Delete a post and all its associated data"""
+async def delete_post(post_id: str, current_user = Depends(get_non_guest_user_dependency)):
+    """Delete a post and all its associated data (owner only)"""
     try:
-        success = await db_service.delete_post(post_id)
+        success = await db_service.delete_post(post_id, user_id=str(current_user.id))
         if not success:
             raise HTTPException(status_code=404, detail="Post not found or could not be deleted")
         return {"success": True, "message": "Post deleted successfully"}
-    except HTTPException:
-        raise
-    except Exception as e:
-        return {"success": False, "error": str(e)}
-
-
-@main_app.delete("/api/posts/clear-all")
-async def clear_all_posts():
-    """Clear all posts from the database (for testing purposes)"""
-    try:
-        success = await db_service.clear_all_posts()
-        if not success:
-            raise HTTPException(status_code=500, detail="Failed to clear all posts")
-        return {"success": True, "message": "All posts cleared successfully"}
     except HTTPException:
         raise
     except Exception as e:
@@ -2459,10 +2445,10 @@ async def get_scheduled_posts(current_user = Depends(get_current_user_dependency
 
 
 @main_app.get("/api/batch/{batch_id}/status")
-async def get_batch_status(batch_id: str):
-    """Get batch operation status"""
+async def get_batch_status(batch_id: str, current_user = Depends(get_current_user_dependency)):
+    """Get batch operation status (owner only)"""
     try:
-        batch_info = await db_service.get_batch_operation_status(batch_id)
+        batch_info = await db_service.get_batch_operation_status(batch_id, user_id=str(current_user.id))
         if not batch_info:
             raise HTTPException(status_code=404, detail="Batch operation not found")
         return {"success": True, "batch": batch_info}
@@ -2473,11 +2459,16 @@ async def get_batch_status(batch_id: str):
 
 
 @main_app.get("/api/batch/{batch_id}/posts")
-async def get_batch_posts(batch_id: str):
-    """Get all posts for a specific batch"""
+async def get_batch_posts(batch_id: str, current_user = Depends(get_current_user_dependency)):
+    """Get all posts for a specific batch (owner only)"""
     try:
-        posts = await db_service.get_posts_by_batch_id(batch_id)
+        batch_info = await db_service.get_batch_operation_status(batch_id, user_id=str(current_user.id))
+        if not batch_info:
+            raise HTTPException(status_code=404, detail="Batch operation not found")
+        posts = await db_service.get_posts_by_batch_id(batch_id, user_id=str(current_user.id))
         return {"success": True, "posts": posts}
+    except HTTPException:
+        raise
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -2493,7 +2484,7 @@ class GenerateScheduleRequest(BaseModel):
 
 
 @main_app.post("/api/generate-schedule")
-async def generate_schedule_dates(request: GenerateScheduleRequest):
+async def generate_schedule_dates(request: GenerateScheduleRequest, current_user = Depends(get_current_user_dependency)):
     """Generate optimal schedule dates for posts without requiring a batch"""
     try:
         if request.num_posts <= 0:
@@ -2523,7 +2514,7 @@ async def schedule_batch_posts(batch_id: str, request: ScheduleBatchRequest, cur
     """Schedule all posts in a batch"""
     try:
         # Generate schedule times based on number of posts and days
-        posts = await db_service.get_posts_by_batch_id(batch_id)
+        posts = await db_service.get_posts_by_batch_id(batch_id, user_id=str(current_user.id))
         if not posts:
             raise HTTPException(status_code=404, detail="No posts found in batch")
         
@@ -2550,22 +2541,11 @@ async def schedule_batch_posts(batch_id: str, request: ScheduleBatchRequest, cur
 
 
 @main_app.get("/api/stats")
-async def get_database_stats():
-    """Get database statistics"""
+async def get_database_stats(current_user = Depends(get_current_user_dependency)):
+    """Get statistics scoped to the signed-in user's own data"""
     try:
-        stats = await db_service.get_database_stats()
+        stats = await db_service.get_database_stats(user_id=str(current_user.id))
         return {"success": True, "stats": stats}
-    except Exception as e:
-        return {"success": False, "error": str(e)}
-
-
-@main_app.get("/api/database/info")
-async def get_database_info():
-    """Get database connection information"""
-    try:
-        from database import get_database_info
-        info = get_database_info()
-        return {"success": True, "database_info": info}
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -2640,11 +2620,11 @@ async def get_calendar_events(
 
 
 @main_app.get("/api/calendar/events/{event_id}")
-async def get_calendar_event(event_id: str):
-    """Get a specific calendar event by ID"""
+async def get_calendar_event(event_id: str, current_user = Depends(get_current_user_dependency)):
+    """Get a specific calendar event by ID (owner only)"""
     try:
         calendar_service = get_calendar_service()
-        event = calendar_service.get_event(event_id)
+        event = calendar_service.get_event(event_id, user_id=str(current_user.id))
         
         if not event:
             raise HTTPException(status_code=404, detail="Calendar event not found")
@@ -2683,18 +2663,18 @@ async def create_calendar_event(request: CalendarEventRequest, current_user = De
 
 
 @main_app.put("/api/calendar/events/{event_id}")
-async def update_calendar_event(event_id: str, request: CalendarEventUpdateRequest):
-    """Update a calendar event"""
+async def update_calendar_event(event_id: str, request: CalendarEventUpdateRequest, current_user = Depends(get_non_guest_user_dependency)):
+    """Update a calendar event (owner only)"""
     try:
         calendar_service = get_calendar_service()
-        
+
         # Build update data from non-None fields
         update_data = {}
         for field, value in request.dict().items():
             if value is not None:
                 update_data[field] = value
-        
-        event = calendar_service.update_event(event_id, update_data)
+
+        event = calendar_service.update_event(event_id, update_data, user_id=str(current_user.id))
         
         if not event:
             raise HTTPException(status_code=404, detail="Calendar event not found")
@@ -2707,12 +2687,12 @@ async def update_calendar_event(event_id: str, request: CalendarEventUpdateReque
 
 
 @main_app.delete("/api/calendar/events/{event_id}")
-async def delete_calendar_event(event_id: str):
-    """Delete a calendar event"""
+async def delete_calendar_event(event_id: str, current_user = Depends(get_non_guest_user_dependency)):
+    """Delete a calendar event (owner only)"""
     try:
         calendar_service = get_calendar_service()
-        
-        success = calendar_service.delete_event(event_id)
+
+        success = calendar_service.delete_event(event_id, user_id=str(current_user.id))
         
         if not success:
             raise HTTPException(status_code=404, detail="Calendar event not found")
@@ -2725,11 +2705,11 @@ async def delete_calendar_event(event_id: str):
 
 
 @main_app.get("/api/calendar/events/post/{post_id}")
-async def get_events_for_post(post_id: str):
-    """Get all calendar events for a specific post"""
+async def get_events_for_post(post_id: str, current_user = Depends(get_current_user_dependency)):
+    """Get all calendar events for a specific post (owner only)"""
     try:
         calendar_service = get_calendar_service()
-        events = calendar_service.get_events_for_post(post_id)
+        events = calendar_service.get_events_for_post(post_id, user_id=str(current_user.id))
         
         return {"success": True, "events": [event.dict() for event in events]}
     except Exception as e:
@@ -2737,11 +2717,11 @@ async def get_events_for_post(post_id: str):
 
 
 @main_app.post("/api/calendar/events/from-post/{post_id}")
-async def create_event_from_post(post_id: str, additional_data: Optional[Dict[str, Any]] = None):
-    """Create a calendar event from an existing post"""
+async def create_event_from_post(post_id: str, additional_data: Optional[Dict[str, Any]] = None, current_user = Depends(get_current_user_dependency)):
+    """Create a calendar event from an existing post (owner only)"""
     try:
         calendar_service = get_calendar_service()
-        event = calendar_service.create_event_from_post(post_id, additional_data or {})
+        event = calendar_service.create_event_from_post(post_id, additional_data or {}, user_id=str(current_user.id))
         
         return {"success": True, "event": event.dict()}
     except Exception as e:
@@ -2749,11 +2729,11 @@ async def create_event_from_post(post_id: str, additional_data: Optional[Dict[st
 
 
 @main_app.get("/api/calendar/events/upcoming")
-async def get_upcoming_events(days_ahead: int = 30):
-    """Get upcoming calendar events"""
+async def get_upcoming_events(days_ahead: int = 30, current_user = Depends(get_current_user_dependency)):
+    """Get upcoming calendar events (owner only)"""
     try:
         calendar_service = get_calendar_service()
-        events = calendar_service.get_upcoming_events(days_ahead)
+        events = calendar_service.get_upcoming_events(days_ahead, user_id=str(current_user.id))
         
         return {"success": True, "events": [event.dict() for event in events]}
     except Exception as e:
@@ -2761,24 +2741,24 @@ async def get_upcoming_events(days_ahead: int = 30):
 
 
 @main_app.post("/api/calendar/sync-all-posts")
-async def sync_all_calendar_with_posts():
-    """Sync calendar events with scheduled posts for all users (no auth required)"""
+async def sync_all_calendar_with_posts(current_user = Depends(get_non_guest_user_dependency)):
+    """Sync calendar events with the signed-in user's scheduled posts"""
     try:
-        # Get all scheduled posts that don't have calendar events
+        # Get the caller's scheduled posts that don't have calendar events
         scheduled_posts_query = """
-            SELECT p.id, p.user_id, p.campaign_name, p.original_description, p.caption, 
+            SELECT p.id, p.user_id, p.campaign_name, p.original_description, p.caption,
                    p.scheduled_at, p.platforms
             FROM posts p
             LEFT JOIN calendar_events c ON c.post_id = p.id
-            WHERE p.status = 'scheduled' 
-              AND p.scheduled_at IS NOT NULL 
-              AND p.user_id IS NOT NULL
+            WHERE p.status = 'scheduled'
+              AND p.scheduled_at IS NOT NULL
+              AND p.user_id = :user_id
               AND c.post_id IS NULL
             ORDER BY p.scheduled_at ASC
         """
-        
+
         from database import db_manager
-        results = await db_manager.fetch_all(scheduled_posts_query)
+        results = await db_manager.fetch_all(scheduled_posts_query, {"user_id": str(current_user.id)})
         
         created_count = 0
         failed_count = 0
@@ -2905,24 +2885,24 @@ async def sync_calendar_with_posts(current_user = Depends(get_current_user_depen
         return {"success": False, "error": str(e)}
 
 @main_app.post("/api/calendar/auto-sync")
-async def auto_sync_calendar_events():
-    """Automatically sync calendar events for all users (called on startup)"""
+async def auto_sync_calendar_events(current_user = Depends(get_non_guest_user_dependency)):
+    """Sync calendar events for the signed-in user's scheduled posts"""
     try:
-        # Get all scheduled posts that don't have calendar events
+        # Get the caller's scheduled posts that don't have calendar events
         scheduled_posts_query = """
-            SELECT p.id, p.user_id, p.campaign_name, p.original_description, p.caption, 
+            SELECT p.id, p.user_id, p.campaign_name, p.original_description, p.caption,
                    p.scheduled_at, p.platforms
             FROM posts p
             LEFT JOIN calendar_events c ON c.post_id = p.id
-            WHERE p.status = 'scheduled' 
-              AND p.scheduled_at IS NOT NULL 
-              AND p.user_id IS NOT NULL
+            WHERE p.status = 'scheduled'
+              AND p.scheduled_at IS NOT NULL
+              AND p.user_id = :user_id
               AND c.post_id IS NULL
             ORDER BY p.scheduled_at ASC
         """
-        
+
         from database import db_manager
-        results = await db_manager.fetch_all(scheduled_posts_query)
+        results = await db_manager.fetch_all(scheduled_posts_query, {"user_id": str(current_user.id)})
         
         created_count = 0
         failed_count = 0
@@ -3247,7 +3227,7 @@ async def get_worst_post(
         return {"success": False, "error": str(e)}
 
 @main_app.get("/api/analytics/metrics")
-async def get_available_metrics():
+async def get_available_metrics(current_user = Depends(get_current_user_dependency)):
     """Get available analytics metrics"""
     try:
         metrics = facebook_analytics.get_available_metrics()
@@ -3261,7 +3241,7 @@ async def get_available_metrics():
         return {"success": False, "error": str(e)}
 
 @main_app.get("/api/analytics/status")
-async def get_analytics_status():
+async def get_analytics_status(current_user = Depends(get_current_user_dependency)):
     """Get analytics service configuration status"""
     try:
         is_configured = facebook_analytics.is_configured()
@@ -3468,7 +3448,7 @@ async def get_facebook_post_insights_stub(post_id: str):
 
 
 @main_app.get("/api/scheduler/status")
-async def get_scheduler_status():
+async def get_scheduler_status(current_user = Depends(get_current_user_dependency)):
     """Get current scheduler service status"""
     try:
         status = await scheduler_service.get_scheduler_status()
@@ -3480,7 +3460,7 @@ async def get_scheduler_status():
 
 # Reddit API Endpoints
 @main_app.get("/api/reddit/status")
-async def get_reddit_status():
+async def get_reddit_status(current_user = Depends(get_current_user_dependency)):
     """Get Reddit service status"""
     try:
         status = reddit_service.get_service_status()
@@ -3527,7 +3507,7 @@ async def schedule_reddit_post(request: dict, current_user = Depends(get_non_gue
 
 
 @main_app.get("/api/reddit/scheduled")
-async def get_scheduled_reddit_posts():
+async def get_scheduled_reddit_posts(current_user = Depends(get_current_user_dependency)):
     """Get scheduled Reddit posts"""
     try:
         result = reddit_service.get_scheduled_posts()
@@ -3547,7 +3527,7 @@ async def publish_scheduled_reddit_post(post_id: str, current_user = Depends(get
 
 
 @main_app.get("/api/reddit/analytics/{post_id}")
-async def get_reddit_analytics(post_id: str):
+async def get_reddit_analytics(post_id: str, current_user = Depends(get_current_user_dependency)):
     """Get Reddit post analytics"""
     try:
         result = reddit_service.get_reddit_analytics(post_id)
@@ -3699,7 +3679,7 @@ async def get_reddit_post_analytics(post_id: str, current_user = Depends(get_cur
 
 # LinkedIn API Endpoints
 @main_app.get("/api/linkedin/status")
-async def get_linkedin_status():
+async def get_linkedin_status(current_user = Depends(get_current_user_dependency)):
     """Get LinkedIn service status"""
     try:
         from linkedin_service import linkedin_service
@@ -3884,7 +3864,7 @@ async def get_twitter_account_analytics(
 
 
 @main_app.get("/api/twitter/posts/my")
-async def get_my_twitter_posts(limit: int = 25):
+async def get_my_twitter_posts(limit: int = 25, current_user = Depends(get_current_user_dependency)):
     """Get your own Twitter posts"""
     try:
         result = twitter_analytics_service.get_my_tweets(limit=limit)
@@ -3894,7 +3874,7 @@ async def get_my_twitter_posts(limit: int = 25):
 
 
 @main_app.get("/api/twitter/post/{tweet_id}/analytics")
-async def get_twitter_post_analytics(tweet_id: str):
+async def get_twitter_post_analytics(tweet_id: str, current_user = Depends(get_current_user_dependency)):
     """Get detailed analytics for a specific Twitter post"""
     try:
         result = twitter_analytics_service.get_tweet_analytics(tweet_id)
@@ -3904,7 +3884,7 @@ async def get_twitter_post_analytics(tweet_id: str):
 
 
 @main_app.get("/api/twitter/post/{tweet_id}/replies")
-async def get_twitter_post_replies(tweet_id: str, limit: int = 25):
+async def get_twitter_post_replies(tweet_id: str, limit: int = 25, current_user = Depends(get_current_user_dependency)):
     """Get replies to a specific Twitter post"""
     try:
         result = twitter_analytics_service.get_tweet_replies(tweet_id, limit=limit)
@@ -4228,7 +4208,7 @@ async def get_instagram_media_insights(
 
 
 @main_app.get("/api/instagram/cache/clear")
-async def clear_instagram_cache():
+async def clear_instagram_cache(current_user = Depends(get_non_guest_user_dependency)):
     """Clear Instagram analytics cache"""
     try:
         instagram_analytics_service.clear_cache()
@@ -4238,7 +4218,7 @@ async def clear_instagram_cache():
 
 
 @main_app.get("/api/instagram/cache/stats")
-async def get_instagram_cache_stats():
+async def get_instagram_cache_stats(current_user = Depends(get_current_user_dependency)):
     """Get Instagram analytics cache statistics"""
     try:
         result = instagram_analytics_service.get_cache_stats()
@@ -4249,7 +4229,7 @@ async def get_instagram_cache_stats():
 
 # Twitter API Endpoints
 @main_app.get("/api/twitter/status")
-async def get_twitter_status():
+async def get_twitter_status(current_user = Depends(get_current_user_dependency)):
     """Get Twitter service status"""
     try:
         from twitter_service import TwitterService
@@ -4326,11 +4306,11 @@ async def schedule_twitter_post(request: dict, current_user = Depends(get_non_gu
 
 
 @main_app.get("/api/twitter/scheduled")
-async def get_scheduled_twitter_posts():
-    """Get scheduled Twitter posts"""
+async def get_scheduled_twitter_posts(current_user = Depends(get_current_user_dependency)):
+    """Get scheduled Twitter posts (owner only)"""
     try:
         from database_service import db_service
-        posts = await db_service.get_scheduled_posts()
+        posts = await db_service.get_scheduled_posts(user_id=str(current_user.id))
         twitter_posts = [post for post in posts if post.get("platform") == "twitter"]
         return {"success": True, "posts": twitter_posts}
     except Exception as e:
@@ -4344,8 +4324,8 @@ async def publish_scheduled_twitter_post(post_id: str, current_user = Depends(ge
         from twitter_service import TwitterService
         from database_service import db_service
         
-        # Get post details
-        post = await db_service.get_post_by_id(post_id)
+        # Get post details (owner only)
+        post = await db_service.get_post_by_id(post_id, user_id=str(current_user.id))
         if not post:
             return {"success": False, "error": "Post not found"}
         
@@ -4370,7 +4350,7 @@ async def publish_scheduled_twitter_post(post_id: str, current_user = Depends(ge
 
 
 @main_app.get("/api/twitter/user/{username}")
-async def get_twitter_user_info(username: str):
+async def get_twitter_user_info(username: str, current_user = Depends(get_current_user_dependency)):
     """Get Twitter user information"""
     try:
         from twitter_service import TwitterService
@@ -4382,7 +4362,7 @@ async def get_twitter_user_info(username: str):
 
 
 @main_app.get("/api/twitter/user/{username}/tweets")
-async def get_twitter_user_tweets(username: str, max_results: int = 10):
+async def get_twitter_user_tweets(username: str, max_results: int = 10, current_user = Depends(get_current_user_dependency)):
     """Get tweets from a Twitter user"""
     try:
         from twitter_service import TwitterService
@@ -4394,7 +4374,7 @@ async def get_twitter_user_tweets(username: str, max_results: int = 10):
 
 
 @main_app.post("/api/scheduler/start")
-async def start_scheduler_service():
+async def start_scheduler_service(current_user = Depends(get_non_guest_user_dependency)):
     """Manually start the scheduler service"""
     try:
         await scheduler_service.start()
@@ -4405,7 +4385,7 @@ async def start_scheduler_service():
 
 
 @main_app.post("/api/scheduler/stop")
-async def stop_scheduler_service():
+async def stop_scheduler_service(current_user = Depends(get_non_guest_user_dependency)):
     """Manually stop the scheduler service"""
     try:
         await scheduler_service.stop()
@@ -4477,7 +4457,7 @@ main_app.include_router(dashboard_router)
 logger = logging.getLogger(__name__)
 
 @main_app.get("/api/trending/ai-topics")
-async def get_ai_trending_topics(category: Optional[str] = None):
+async def get_ai_trending_topics(category: Optional[str] = None, current_user = Depends(get_current_user_dependency)):
     """Get AI-powered trending topics with optional category filter"""
     try:
         result = trending_service.get_trending_topics(category)
@@ -4490,7 +4470,7 @@ async def get_ai_trending_topics(category: Optional[str] = None):
         }
 
 @main_app.post("/api/trending/refresh")
-async def refresh_trending_topics():
+async def refresh_trending_topics(current_user = Depends(get_non_guest_user_dependency)):
     """Force refresh trending topics (bypass cache)"""
     try:
         result = trending_service.refresh_topics()

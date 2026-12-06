@@ -613,18 +613,19 @@ class DatabaseService:
         description: str,
         num_posts: int,
         days_duration: int,
-        created_by: str = None
+        created_by: str = None,
+        user_id: str = None
     ) -> str:
         """Create a new batch operation record"""
         try:
             query = """
                 INSERT INTO batch_operations (id, description, num_posts, days_duration,
-                                            status, created_by)
+                                            status, created_by, user_id)
                 VALUES (:id, :description, :num_posts, :days_duration,
-                       :status, :created_by)
+                       :status, :created_by, :user_id)
                 RETURNING id
             """
-            
+
             batch_id = str(uuid.uuid4())
             values = {
                 "id": batch_id,
@@ -632,7 +633,8 @@ class DatabaseService:
                 "num_posts": num_posts,
                 "days_duration": days_duration,
                 "status": "in_progress",
-                "created_by": created_by
+                "created_by": created_by,
+                "user_id": user_id
             }
             
             await db_manager.execute_query(query, values)
@@ -687,8 +689,9 @@ class DatabaseService:
             raise
     
     @staticmethod
-    async def get_post_by_id(post_id: str) -> Optional[Dict[str, Any]]:
-        """Get a post by ID with all related data"""
+    async def get_post_by_id(post_id: str, user_id: str = None) -> Optional[Dict[str, Any]]:
+        """Get a post by ID with all related data. When user_id is given, only
+        return the post if it belongs to that user (ownership scoping)."""
         try:
             query = """
                 SELECT p.*, c.name as campaign_name
@@ -696,8 +699,12 @@ class DatabaseService:
                 LEFT JOIN campaigns c ON p.campaign_id = c.id
                 WHERE p.id = :post_id
             """
-            
-            result = await db_manager.fetch_one(query, {"post_id": post_id})
+            params = {"post_id": post_id}
+            if user_id:
+                query += " AND p.user_id = :user_id"
+                params["user_id"] = user_id
+
+            result = await db_manager.fetch_one(query, params)
             if not result:
                 return None
 
@@ -876,14 +883,21 @@ class DatabaseService:
             return []
     
     @staticmethod
-    async def get_batch_operation_status(batch_id: str) -> Optional[Dict[str, Any]]:
-        """Get batch operation status"""
+    async def get_batch_operation_status(batch_id: str, user_id: str = None) -> Optional[Dict[str, Any]]:
+        """Get batch operation status. When user_id is given, only return the
+        batch if it belongs to that user (ownership scoping)."""
         try:
             query = """
                 SELECT * FROM batch_operations WHERE id = :batch_id
             """
-            
-            result = await db_manager.fetch_one(query, {"batch_id": batch_id})
+            params = {"batch_id": batch_id}
+            if user_id:
+                # Legacy batches created before ownership was recorded have a
+                # NULL user_id; their posts are still filtered per-user.
+                query += " AND (user_id = :user_id OR user_id IS NULL)"
+                params["user_id"] = user_id
+
+            result = await db_manager.fetch_one(query, params)
             return DatabaseService._record_to_dict(result)
             
         except Exception as e:
@@ -891,8 +905,9 @@ class DatabaseService:
             return None
     
     @staticmethod
-    async def get_posts_by_batch_id(batch_id: str) -> List[Dict[str, Any]]:
-        """Get all posts for a specific batch ID"""
+    async def get_posts_by_batch_id(batch_id: str, user_id: str = None) -> List[Dict[str, Any]]:
+        """Get all posts for a specific batch ID. When user_id is given, only
+        return posts belonging to that user (ownership scoping)."""
         try:
             query = """
                 SELECT p.id, p.user_id, p.original_description, p.caption, p.image_path,
@@ -901,10 +916,16 @@ class DatabaseService:
                 FROM posts p
                 LEFT JOIN campaigns c ON p.campaign_id = c.id
                 WHERE p.batch_id = :batch_id
+            """
+            params = {"batch_id": batch_id}
+            if user_id:
+                query += " AND p.user_id = :user_id"
+                params["user_id"] = user_id
+            query += """
                 ORDER BY p.created_at ASC
             """
-            
-            results = await db_manager.fetch_all(query, {"batch_id": batch_id})
+
+            results = await db_manager.fetch_all(query, params)
             converted_rows = [
                 DatabaseService._record_to_dict(row) for row in (results or [])
             ]
@@ -924,8 +945,8 @@ class DatabaseService:
     ) -> bool:
         """Schedule all posts in a batch with specified platforms and times"""
         try:
-            # Get all posts in the batch
-            posts = await DatabaseService.get_posts_by_batch_id(batch_id)
+            # Get all posts in the batch (scoped to the owner when known)
+            posts = await DatabaseService.get_posts_by_batch_id(batch_id, user_id=user_id)
             
             if not posts:
                 raise Exception("No posts found in batch")
@@ -1016,20 +1037,32 @@ class DatabaseService:
             return None
     
     @staticmethod
-    async def get_database_stats() -> Dict[str, Any]:
-        """Get database statistics"""
+    async def get_database_stats(user_id: str = None) -> Dict[str, Any]:
+        """Get database statistics. When user_id is given, counts are scoped
+        to that user's own data only."""
         try:
-            queries = {
-                "total_posts": "SELECT COUNT(*) as count FROM posts",
-                "total_images": "SELECT COUNT(*) as count FROM images",
-                "total_captions": "SELECT COUNT(*) as count FROM captions",
-                "pending_schedules": "SELECT COUNT(*) as count FROM posting_schedules WHERE status = 'pending'",
-                "active_batches": "SELECT COUNT(*) as count FROM batch_operations WHERE status = 'in_progress'"
-            }
-            
+            if user_id:
+                queries = {
+                    "total_posts": "SELECT COUNT(*) as count FROM posts WHERE user_id = :user_id",
+                    "total_images": "SELECT COUNT(*) as count FROM images i JOIN posts p ON i.post_id = p.id WHERE p.user_id = :user_id",
+                    "total_captions": "SELECT COUNT(*) as count FROM captions c JOIN posts p ON c.post_id = p.id WHERE p.user_id = :user_id",
+                    "pending_schedules": "SELECT COUNT(*) as count FROM posting_schedules s JOIN posts p ON s.post_id = p.id WHERE s.status = 'pending' AND p.user_id = :user_id",
+                    "active_batches": "SELECT COUNT(*) as count FROM batch_operations WHERE status = 'in_progress' AND user_id = :user_id"
+                }
+                params = {"user_id": user_id}
+            else:
+                queries = {
+                    "total_posts": "SELECT COUNT(*) as count FROM posts",
+                    "total_images": "SELECT COUNT(*) as count FROM images",
+                    "total_captions": "SELECT COUNT(*) as count FROM captions",
+                    "pending_schedules": "SELECT COUNT(*) as count FROM posting_schedules WHERE status = 'pending'",
+                    "active_batches": "SELECT COUNT(*) as count FROM batch_operations WHERE status = 'in_progress'"
+                }
+                params = {}
+
             stats = {}
             for key, query in queries.items():
-                result = await db_manager.fetch_one(query)
+                result = await db_manager.fetch_one(query, params)
                 stats[key] = result['count'] if result else 0
             
             return stats
@@ -1096,9 +1129,19 @@ class DatabaseService:
             return []
     
     @staticmethod
-    async def delete_post(post_id: str) -> bool:
-        """Delete a post and all its associated data"""
+    async def delete_post(post_id: str, user_id: str = None) -> bool:
+        """Delete a post and all its associated data. When user_id is given,
+        only delete if the post belongs to that user (ownership scoping);
+        returns False when the post does not exist or is not owned."""
         try:
+            if user_id:
+                owned = await db_manager.fetch_one(
+                    "SELECT id FROM posts WHERE id = :post_id AND user_id = :user_id",
+                    {"post_id": post_id, "user_id": user_id}
+                )
+                if not owned:
+                    return False
+
             # Delete in order: schedules -> captions -> images -> post
             # This avoids foreign key constraint issues
             
@@ -1187,20 +1230,27 @@ class DatabaseService:
     ) -> bool:
         """Update a post's schedule and create calendar event if needed"""
         try:
-            # Update the post
+            # Update the post (ownership-scoped when the caller is known;
+            # legacy rows with no owner may still be scheduled and get backfilled)
             update_query = """
-                UPDATE posts 
+                UPDATE posts
                 SET scheduled_at = :scheduled_at, status = :status, platforms = :platforms
                 WHERE id = :post_id
-                RETURNING id, user_id, campaign_name, original_description, caption
             """
-            
-            result = await db_manager.fetch_one(update_query, {
+            update_params = {
                 "post_id": post_id,
                 "scheduled_at": scheduled_at,
                 "status": status,
                 "platforms": platforms
-            })
+            }
+            if user_id:
+                update_query += " AND (user_id = :user_id OR user_id IS NULL)"
+                update_params["user_id"] = user_id
+            update_query += """
+                RETURNING id, user_id, campaign_name, original_description, caption
+            """
+
+            result = await db_manager.fetch_one(update_query, update_params)
             
             if not result:
                 return False

@@ -76,12 +76,16 @@ class CalendarService:
             logger.error(f"Failed to create calendar event: {e}")
             raise
 
-    def get_event(self, event_id: str) -> Optional[CalendarEventResponse]:
-        """Get a calendar event by ID"""
+    def get_event(self, event_id: str, user_id: Optional[str] = None) -> Optional[CalendarEventResponse]:
+        """Get a calendar event by ID. When user_id is given, only return
+        the event if it belongs to that user (ownership scoping)."""
         try:
-            event = self.db.query(CalendarEvent).filter(
+            query = self.db.query(CalendarEvent).filter(
                 CalendarEvent.id == uuid.UUID(event_id)
-            ).first()
+            )
+            if user_id:
+                query = query.filter(CalendarEvent.user_id == uuid.UUID(user_id))
+            event = query.first()
             
             if not event:
                 return None
@@ -137,12 +141,16 @@ class CalendarService:
             logger.error(f"Failed to get calendar events: {e}")
             raise
 
-    def update_event(self, event_id: str, update_data: Dict[str, Any]) -> Optional[CalendarEventResponse]:
-        """Update a calendar event"""
+    def update_event(self, event_id: str, update_data: Dict[str, Any], user_id: Optional[str] = None) -> Optional[CalendarEventResponse]:
+        """Update a calendar event. When user_id is given, only update if
+        the event belongs to that user (ownership scoping)."""
         try:
-            event = self.db.query(CalendarEvent).filter(
+            query = self.db.query(CalendarEvent).filter(
                 CalendarEvent.id == uuid.UUID(event_id)
-            ).first()
+            )
+            if user_id:
+                query = query.filter(CalendarEvent.user_id == uuid.UUID(user_id))
+            event = query.first()
             
             if not event:
                 return None
@@ -173,12 +181,16 @@ class CalendarService:
             logger.error(f"Failed to update calendar event {event_id}: {e}")
             raise
 
-    def delete_event(self, event_id: str) -> bool:
-        """Delete a calendar event"""
+    def delete_event(self, event_id: str, user_id: Optional[str] = None) -> bool:
+        """Delete a calendar event. When user_id is given, only delete if
+        the event belongs to that user (ownership scoping)."""
         try:
-            event = self.db.query(CalendarEvent).filter(
+            query = self.db.query(CalendarEvent).filter(
                 CalendarEvent.id == uuid.UUID(event_id)
-            ).first()
+            )
+            if user_id:
+                query = query.filter(CalendarEvent.user_id == uuid.UUID(user_id))
+            event = query.first()
             
             if not event:
                 return False
@@ -194,12 +206,16 @@ class CalendarService:
             logger.error(f"Failed to delete calendar event {event_id}: {e}")
             raise
 
-    def get_events_for_post(self, post_id: str) -> List[CalendarEventResponse]:
-        """Get all calendar events associated with a specific post"""
+    def get_events_for_post(self, post_id: str, user_id: Optional[str] = None) -> List[CalendarEventResponse]:
+        """Get all calendar events associated with a specific post. When
+        user_id is given, only return that user's events."""
         try:
-            events = self.db.query(CalendarEvent).filter(
+            query = self.db.query(CalendarEvent).filter(
                 CalendarEvent.post_id == uuid.UUID(post_id)
-            ).order_by(CalendarEvent.start_time).all()
+            )
+            if user_id:
+                query = query.filter(CalendarEvent.user_id == uuid.UUID(user_id))
+            events = query.order_by(CalendarEvent.start_time).all()
             
             return [CalendarEventResponse.from_orm(event) for event in events]
             
@@ -207,10 +223,15 @@ class CalendarService:
             logger.error(f"Failed to get events for post {post_id}: {e}")
             raise
 
-    def create_event_from_post(self, post_id: str, additional_data: Dict[str, Any] = None) -> Optional[CalendarEventResponse]:
-        """Create a calendar event from an existing post"""
+    def create_event_from_post(self, post_id: str, additional_data: Dict[str, Any] = None, user_id: Optional[str] = None) -> Optional[CalendarEventResponse]:
+        """Create a calendar event from an existing post. When user_id is
+        given, the post must belong to that user and the new event is
+        owned by them."""
         try:
-            post = self.db.query(Post).filter(Post.id == uuid.UUID(post_id)).first()
+            post_query = self.db.query(Post).filter(Post.id == uuid.UUID(post_id))
+            if user_id:
+                post_query = post_query.filter(Post.user_id == uuid.UUID(user_id))
+            post = post_query.first()
             if not post:
                 raise ValueError(f"Post {post_id} not found")
             
@@ -233,6 +254,7 @@ class CalendarService:
                 
             event_data = {
                 'post_id': post_id,
+                'user_id': user_id or (str(post.user_id) if post.user_id else None),
                 'title': event_title,
                 'description': post.caption or post.original_description,
                 'start_time': post.scheduled_at or datetime.now(),
@@ -254,13 +276,14 @@ class CalendarService:
             logger.error(f"Failed to create event from post {post_id}: {e}")
             raise
 
-    def get_upcoming_events(self, days_ahead: int = 30) -> List[CalendarEventResponse]:
-        """Get upcoming events within specified days"""
+    def get_upcoming_events(self, days_ahead: int = 30, user_id: Optional[str] = None) -> List[CalendarEventResponse]:
+        """Get upcoming events within specified days, scoped to the user
+        when user_id is given."""
         try:
             start_date = datetime.now()
             end_date = start_date + timedelta(days=days_ahead)
-            
-            return self.get_events(start_date=start_date, end_date=end_date)
+
+            return self.get_events(start_date=start_date, end_date=end_date, user_id=user_id)
             
         except Exception as e:
             logger.error(f"Failed to get upcoming events: {e}")
