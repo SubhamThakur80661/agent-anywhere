@@ -2,7 +2,7 @@
 Authentication routes for Google OAuth and Solana Wallet integration
 """
 
-from fastapi import APIRouter, HTTPException, status, Depends, Response
+from fastapi import APIRouter, HTTPException, status, Depends, Response, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 from typing import Optional
@@ -16,58 +16,39 @@ router = APIRouter(prefix="/auth", tags=["authentication"])
 # In-memory nonce storage (use Redis in production)
 wallet_nonces = {}
 
+# --- Simple in-memory throttling for credential endpoints -------------------
+# Keyed by (bucket, identifier); single-instance deployment assumption.
+_throttle_hits = {}
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request and request.client else "unknown"
+
+
+def _throttle_check(bucket: str, identifier: str, limit: int, window_seconds: int = 600) -> None:
+    now = time.time()
+    key = (bucket, identifier)
+    hits = [t for t in _throttle_hits.get(key, []) if now - t < window_seconds]
+    _throttle_hits[key] = hits
+    if len(hits) >= limit:
+        raise HTTPException(status_code=429, detail="Too many attempts. Please wait a few minutes and try again.")
+
+
+def _throttle_record(bucket: str, identifier: str) -> None:
+    _throttle_hits.setdefault((bucket, identifier), []).append(time.time())
+
+
+def _throttle_clear(bucket: str, identifier: str) -> None:
+    _throttle_hits.pop((bucket, identifier), None)
+
 
 # Explicit OPTIONS handlers for CORS preflight
-@router.options("/register")
-async def options_register():
-    """Handle CORS preflight for register endpoint"""
-    return Response(
-        status_code=200,
-        headers={
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "POST, OPTIONS",
-            "Access-Control-Allow-Headers": "*",
-        }
-    )
 
 
-@router.options("/login")
-async def options_login():
-    """Handle CORS preflight for login endpoint"""
-    return Response(
-        status_code=200,
-        headers={
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "POST, OPTIONS",
-            "Access-Control-Allow-Headers": "*",
-        }
-    )
 
 
-@router.options("/google")
-async def options_google():
-    """Handle CORS preflight for google auth endpoint"""
-    return Response(
-        status_code=200,
-        headers={
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "POST, OPTIONS",
-            "Access-Control-Allow-Headers": "*",
-        }
-    )
 
 
-@router.options("/guest")
-async def options_guest():
-    """Handle CORS preflight for guest auth endpoint"""
-    return Response(
-        status_code=200,
-        headers={
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "POST, OPTIONS",
-            "Access-Control-Allow-Headers": "*",
-        }
-    )
 security = HTTPBearer()
 # Use the global instance from auth_service module instead of creating a new one
 
@@ -110,15 +91,13 @@ class AuthResponse(BaseModel):
 
 
 @router.post("/register")
-async def register(request: RegisterRequest, response: Response):
+async def register(request: RegisterRequest, http_request: Request):
     """
     Register a new user with email and password
     """
-    # Add CORS headers to response
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-    response.headers["Access-Control-Allow-Headers"] = "*"
-    
+    _throttle_check("register", _client_ip(http_request), limit=20)
+    _throttle_record("register", _client_ip(http_request))
+
     try:
         # Validate email format
         if "@" not in request.email or "." not in request.email.split("@")[1]:
@@ -128,10 +107,10 @@ async def register(request: RegisterRequest, response: Response):
             )
         
         # Validate password length
-        if len(request.password) < 6:
+        if len(request.password) < 8:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Password must be at least 6 characters"
+                detail="Password must be at least 8 characters"
             )
         
         # Register user
@@ -162,22 +141,26 @@ async def register(request: RegisterRequest, response: Response):
 
 
 @router.post("/login", response_model=AuthResponse)
-async def login(request: LoginRequest):
+async def login(request: LoginRequest, http_request: Request):
     """
     Login user with email and password
     """
+    throttle_id = f"{request.email.strip().lower()}|{_client_ip(http_request)}"
+    _throttle_check("login", throttle_id, limit=10)
     try:
         # Authenticate user
         user = await auth_service.authenticate_user(
             email=request.email,
             password=request.password
         )
-        
+
         if not user:
+            _throttle_record("login", throttle_id)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid email or password"
             )
+        _throttle_clear("login", throttle_id)
         
         # Generate JWT token
         access_token = auth_service.create_access_token(user.id)
@@ -232,7 +215,9 @@ async def google_auth(request: GoogleTokenRequest):
 
 
 @router.post("/guest", response_model=AuthResponse)
-async def guest_auth():
+async def guest_auth(http_request: Request):
+    _throttle_check("guest", _client_ip(http_request), limit=30)
+    _throttle_record("guest", _client_ip(http_request))
     """
     Sign in as the shared demo/guest user, no credentials needed.
 
@@ -280,34 +265,18 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
 # SOLANA WALLET AUTHENTICATION
 # ============================================
 
-@router.options("/wallet/nonce")
-async def options_wallet_nonce():
-    """Handle CORS preflight for wallet nonce endpoint"""
-    return Response(
-        status_code=200,
-        headers={
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "POST, OPTIONS",
-            "Access-Control-Allow-Headers": "*",
-        }
-    )
 
 
-@router.options("/wallet/verify")
-async def options_wallet_verify():
-    """Handle CORS preflight for wallet verify endpoint"""
-    return Response(
-        status_code=200,
-        headers={
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "POST, OPTIONS",
-            "Access-Control-Allow-Headers": "*",
-        }
-    )
 
 
 @router.post("/wallet/nonce", response_model=WalletNonceResponse)
-async def get_wallet_nonce(request: WalletNonceRequest):
+async def get_wallet_nonce(request: WalletNonceRequest, http_request: Request):
+    _throttle_check("wallet_nonce", _client_ip(http_request), limit=30)
+    _throttle_record("wallet_nonce", _client_ip(http_request))
+    # Purge expired nonces so the in-memory store cannot grow unbounded
+    _now = time.time()
+    for _addr in [a for a, v in wallet_nonces.items() if _now > v.get("expires", 0)]:
+        del wallet_nonces[_addr]
     """
     Generate a nonce/message for wallet signature verification.
     The user signs this message to prove wallet ownership.

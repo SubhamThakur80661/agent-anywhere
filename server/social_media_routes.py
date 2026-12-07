@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, status, Request, Header
+from fastapi import APIRouter, HTTPException, status, Request, Header, Depends
 from pydantic import BaseModel, validator
 from typing import Dict, Optional, Any
 import asyncio
@@ -13,11 +13,64 @@ from reddit_oauth_helper import get_reddit_auth_url, exchange_code_for_tokens, g
 from linkedin_service import linkedin_service
 from linkedin_oauth_helper import get_linkedin_auth_url, exchange_code_for_tokens as exchange_linkedin_code, get_linkedin_user_info
 from env_manager import env_manager
+from auth_routes import get_current_user_dependency, get_non_guest_user_dependency
 from fastapi.responses import RedirectResponse, HTMLResponse
 import secrets
 from trending_topics_service import TrendingTopicsService
  
 router = APIRouter(prefix="/social-media", tags=["social-media"])
+
+# --- Signed OAuth state -------------------------------------------------------
+# The OAuth `state` parameter binds a callback to the authenticated user who
+# started the connect flow. It is a short-lived HS256 JWT (signed with
+# JWT_SECRET), never a bare user_id: an unsigned state lets anyone hand-craft
+# a callback that links their social account to another user's id.
+import time as _time
+import jwt as _jwt
+
+_OAUTH_STATE_TTL = 600  # seconds
+_twitter_pkce_store: Dict[str, Any] = {}  # nonce -> (code_verifier, expires_at)
+_FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "https://agent-anywhere.vercel.app")
+
+
+def _make_oauth_state(user_id: str, platform: str, code_verifier: Optional[str] = None) -> str:
+    from auth_service import auth_service
+    nonce = secrets.token_urlsafe(16)
+    if code_verifier is not None:
+        # PKCE verifier stays server-side, keyed by the state nonce (single-use).
+        _twitter_pkce_store[nonce] = (code_verifier, int(_time.time()) + _OAUTH_STATE_TTL)
+    now = int(_time.time())
+    payload = {
+        "sub": str(user_id),
+        "platform": platform,
+        "purpose": "oauth_connect",
+        "nonce": nonce,
+        "iat": now,
+        "exp": now + _OAUTH_STATE_TTL,
+    }
+    return _jwt.encode(payload, auth_service.jwt_secret, algorithm="HS256")
+
+
+def _verify_oauth_state(state: Optional[str], platform: str):
+    """Return (user_id, nonce) or raise 400. Rejects unsigned/expired states."""
+    from auth_service import auth_service
+    if not state:
+        raise HTTPException(status_code=400, detail="Missing state parameter")
+    try:
+        payload = _jwt.decode(state, auth_service.jwt_secret, algorithms=["HS256"])
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid or expired state parameter")
+    if payload.get("purpose") != "oauth_connect" or payload.get("platform") != platform or not payload.get("sub"):
+        raise HTTPException(status_code=400, detail="Invalid state parameter")
+    return str(payload["sub"]), payload.get("nonce")
+
+
+def _pop_code_verifier(nonce: Optional[str]) -> str:
+    item = _twitter_pkce_store.pop(nonce, None) if nonce else None
+    if not item or item[1] < int(_time.time()):
+        raise HTTPException(status_code=400, detail="Invalid or expired state parameter")
+    return item[0]
+
  
 class PlatformCredentials(BaseModel):
     """Model for platform credentials"""
@@ -60,7 +113,7 @@ class TopicDetailsResponse(BaseModel):
 trending_topics_service = TrendingTopicsService()
 
 @router.post("/trending/topic-details", response_model=TopicDetailsResponse)
-async def get_topic_details(request: TopicDetailsRequest):
+async def get_topic_details(request: TopicDetailsRequest, current_user = Depends(get_current_user_dependency)):
     """Get detailed information about a trending topic using Groq API"""
     try:
         details = trending_topics_service.get_topic_details(request.topic, request.category)
@@ -368,17 +421,13 @@ async def get_platform_status(platform: str, authorization: Optional[str] = Head
             detail=f"Unsupported platform: {platform}"
         )
    
-    # Try to get user_id from authorization header (if authenticated)
-    user_id = None
-    try:
-        from auth_service import auth_service
-        from database_service import db_service
-        if authorization and authorization.startswith("Bearer "):
-            token = authorization.replace("Bearer ", "")
-            current_user = await auth_service.get_current_user(token)
-            user_id = str(current_user.id) if current_user else None
-    except:
-        pass  # If auth fails, continue without user_id
+    # Require a valid login: connection status is per-user data
+    from auth_service import auth_service
+    from database_service import db_service
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Authentication required")
+    current_user = await auth_service.get_current_user(authorization.replace("Bearer ", ""))
+    user_id = str(current_user.id)
    
     # Test connection based on platform, passing user_id if available
     connection_testers = {
@@ -461,11 +510,8 @@ async def connect_platform(
         # Guests can look around but cannot connect real social accounts
         auth_service.require_non_guest(current_user)
         
-        # Encode user_id in state parameter for OAuth callbacks
-        import base64
-        import json
-        state_data = {"user_id": user_id}
-        state_encoded = base64.urlsafe_b64encode(json.dumps(state_data).encode()).decode()
+        # Signed state binds the callback to this authenticated user
+        state_encoded = _make_oauth_state(user_id, "facebook")
         
         # ----- FACEBOOK FLOW -----
         if platform == "facebook":
@@ -544,11 +590,8 @@ async def connect_platform(
                     detail="Reddit Client ID and Client Secret must be configured in environment variables. Please set REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET in your .env file."
                 )
             
-            # Encode user_id in state parameter
-            import base64
-            import json
-            state_data = {"user_id": user_id, "csrf": secrets.token_urlsafe(16)}
-            state_encoded = base64.urlsafe_b64encode(json.dumps(state_data).encode()).decode()
+            # Signed state binds the callback to this authenticated user
+            state_encoded = _make_oauth_state(user_id, "reddit")
             auth_url = get_reddit_auth_url(state_encoded)
             return OAuth2Response(auth_url=auth_url)
         
@@ -557,8 +600,8 @@ async def connect_platform(
             from linkedin_oauth_helper import LINKEDIN_CLIENT_ID
             if not LINKEDIN_CLIENT_ID:
                 raise HTTPException(status_code=400, detail="LinkedIn Client ID must be configured in environment variables")
-            # Generate random state for CSRF protection
-            state = secrets.token_urlsafe(32)
+            # Signed state binds the callback to this authenticated user
+            state = _make_oauth_state(user_id, "linkedin")
             auth_url = get_linkedin_auth_url(state)
             return OAuth2Response(auth_url=auth_url)
  
@@ -571,15 +614,8 @@ async def connect_platform(
             # Generate code verifier for PKCE
             code_verifier = generate_code_verifier()
             
-            # Encode user_id and code_verifier in state parameter
-            import base64
-            import json
-            state_data = {
-                "user_id": user_id,
-                "csrf": secrets.token_urlsafe(16),
-                "code_verifier": code_verifier  # Store verifier for token exchange
-            }
-            state_encoded = base64.urlsafe_b64encode(json.dumps(state_data).encode()).decode()
+            # Signed state; the PKCE verifier stays server-side (never in the URL)
+            state_encoded = _make_oauth_state(user_id, "twitter", code_verifier=code_verifier)
             
             auth_url, _ = get_twitter_auth_url(state_encoded, code_verifier)
             return OAuth2Response(auth_url=auth_url)
@@ -641,7 +677,7 @@ async def connect_platform(
                 
                 # Save to unified database table
                 await db_service.save_social_media_account(
-                    user_id=user_id or "demo_user_123",
+                    user_id=user_id,
                     platform="twitter",
                     account_id=account_id,
                     access_token=credentials.get("TWITTER_ACCESS_TOKEN"),
@@ -761,7 +797,7 @@ async def get_supported_platforms():
     }
  
 @router.get("/status")
-async def get_all_platforms_status():
+async def get_all_platforms_status(authorization: Optional[str] = Header(None)):
     """Get connection status for all platforms"""
     platforms = ["facebook", "instagram", "twitter", "reddit", "linkedin"]
     status_results = {}
@@ -769,7 +805,7 @@ async def get_all_platforms_status():
     for platform in platforms:
         try:
             # Get individual platform status
-            status_response = await get_platform_status(platform)
+            status_response = await get_platform_status(platform, authorization)
             status_results[platform] = {
                 "connected": status_response.connected,
                 "has_credentials": status_response.has_credentials,
@@ -953,7 +989,10 @@ async def facebook_callback(
         import json
 
         def _popup_response(event_type: str, message: str):
-            safe_message = (message or "").replace("'", "\\'").replace("\n", " ")
+            import html as _html
+            import json as _json
+            safe_message = _html.escape(message or "")
+            safe_message_js = _json.dumps(message or "")
             html = f"""<!doctype html>
 <html>
   <head>
@@ -999,8 +1038,8 @@ async def facebook_callback(
             window.opener.postMessage({{
               type: '{event_type}',
               platform: 'facebook',
-              message: '{safe_message}'
-            }}, '*');
+              message: {safe_message_js}
+            }}, '{_FRONTEND_ORIGIN}');
           }}
         }} catch (err) {{
           console.error('postMessage failed', err);
@@ -1029,21 +1068,11 @@ async def facebook_callback(
                 error_msg = "Facebook authorization was cancelled by the user. Please grant the requested permissions to continue."
             return _popup_error(error_msg)
 
-        # Decode user_id from state parameter if available
-        user_id = None
-        if state:
-            try:
-                state_decoded = base64.urlsafe_b64decode(state.encode()).decode()
-                state_data = json.loads(state_decoded)
-                user_id = state_data.get("user_id")
-            except:
-                pass
-        
-        if not user_id:
-            raise HTTPException(status_code=400, detail="Missing user identity in Facebook OAuth callback. Please retry the connection.")
+        # Verify the signed state binds this callback to the user who
+        # started the connect flow (rejects hand-crafted states)
+        user_id, _nonce = _verify_oauth_state(state, "facebook")
 
-        # A guest must not be able to finish a connect flow, even with a
-        # hand-crafted state parameter
+        # A guest must not be able to finish a connect flow
         from auth_service import auth_service
         if await auth_service.is_guest_user_id(user_id):
             return _popup_error("Guest accounts can't connect social accounts. Sign in with a real account to connect Facebook.")
@@ -1059,7 +1088,7 @@ async def facebook_callback(
                 f"&client_secret={FACEBOOK_APP_SECRET}&code={code}"
             )
             token_data = token_resp.json()
-        print(f"   ↳ Token exchange response: {token_resp.status_code} {token_data}")
+        print(f"   ↳ Token exchange response: {token_resp.status_code}")
         short_token = token_data.get("access_token")
         if not short_token:
             error_obj = token_data.get("error", {})
@@ -1215,7 +1244,10 @@ async def reddit_callback(code: Optional[str] = None, state: Optional[str] = Non
     """
     # Helper functions for popup communication (same as Facebook callback)
     def _popup_response(event_type: str, message: str):
-        safe_message = (message or "").replace("'", "\\'").replace("\n", " ")
+        import html as _html
+        import json as _json
+        safe_message = _html.escape(message or "")
+        safe_message_js = _json.dumps(message or "")
         html = f"""<!doctype html>
 <html>
   <head>
@@ -1248,7 +1280,7 @@ async def reddit_callback(code: Optional[str] = None, state: Optional[str] = Non
     </div>
     <script>
       if (window.opener) {{
-        window.opener.postMessage({{ type: '{event_type}', message: '{safe_message}' }}, '*');
+        window.opener.postMessage({{ type: '{event_type}', message: {safe_message_js} }}, '{_FRONTEND_ORIGIN}');
         setTimeout(() => window.close(), 1500);
       }} else {{
         setTimeout(() => {{
@@ -1273,9 +1305,16 @@ async def reddit_callback(code: Optional[str] = None, state: Optional[str] = Non
         if not code:
             return _popup_error("Authorization code not provided by Reddit")
         
-        if not state:
-            return _popup_error("State parameter not provided")
-        
+        # Verify the signed state before exchanging the code
+        try:
+            user_id, _nonce = _verify_oauth_state(state, "reddit")
+        except HTTPException:
+            return _popup_error("Invalid or expired connection link. Please try connecting Reddit again.")
+
+        from auth_service import auth_service
+        if await auth_service.is_guest_user_id(user_id):
+            return _popup_error("Guest accounts can't connect social accounts. Sign in with a real account to connect Reddit.")
+
         # 1️⃣ Exchange code for tokens
         try:
             token_data = exchange_code_for_tokens(code)
@@ -1311,24 +1350,6 @@ async def reddit_callback(code: Optional[str] = None, state: Optional[str] = Non
             print(f"❌ {error_msg}")
             return _popup_error(error_msg)
         
-        # Decode user_id from state parameter if available
-        user_id = "demo_user_123"  # Default fallback
-        if state:
-            try:
-                import base64
-                import json
-                state_decoded = base64.urlsafe_b64decode(state.encode()).decode()
-                state_data = json.loads(state_decoded)
-                user_id = state_data.get("user_id", "demo_user_123")
-            except Exception as e:
-                print(f"⚠️ Failed to decode state: {e}")
-                # Continue with default user_id
-
-        # A guest must not be able to finish a connect flow, even with a
-        # hand-crafted state parameter
-        from auth_service import auth_service
-        if user_id != "demo_user_123" and await auth_service.is_guest_user_id(user_id):
-            return _popup_error("Guest accounts can't connect social accounts. Sign in with a real account to connect Reddit.")
 
         from datetime import datetime, timedelta
         from database_service import db_service
@@ -1459,28 +1480,13 @@ async def twitter_callback(
         from datetime import datetime, timedelta
         from urllib.parse import quote_plus
         
-        # Decode state to get user_id and code_verifier
-        user_id = "demo_user_123"  # Default fallback
-        code_verifier = None
-        if state:
-            try:
-                import base64
-                import json
-                state_decoded = base64.urlsafe_b64decode(state.encode()).decode()
-                state_data = json.loads(state_decoded)
-                user_id = state_data.get("user_id", "demo_user_123")
-                code_verifier = state_data.get("code_verifier")
-            except Exception as e:
-                print(f"⚠️ Failed to decode state: {e}")
-                raise HTTPException(status_code=400, detail="Invalid state parameter")
-        
-        if not code_verifier:
-            raise HTTPException(status_code=400, detail="Code verifier not found in state")
+        # Verify the signed state and recover the server-side PKCE verifier
+        user_id, _nonce = _verify_oauth_state(state, "twitter")
+        code_verifier = _pop_code_verifier(_nonce)
 
-        # A guest must not be able to finish a connect flow, even with a
-        # hand-crafted state parameter
+        # A guest must not be able to finish a connect flow
         from auth_service import auth_service
-        if user_id != "demo_user_123" and await auth_service.is_guest_user_id(user_id):
+        if await auth_service.is_guest_user_id(user_id):
             raise HTTPException(status_code=403, detail="Guest accounts can't connect social accounts. Sign in with a real account to connect Twitter.")
 
         # 1️⃣ Exchange code for tokens
@@ -1603,7 +1609,14 @@ async def linkedin_callback(code: Optional[str] = None, state: Optional[str] = N
                 status_code=400,
                 detail="Missing authorization code from LinkedIn. Please try connecting again."
             )
-        
+
+        # Verify the signed state binds this callback to the user who
+        # started the connect flow; guests cannot connect accounts
+        user_id, _nonce = _verify_oauth_state(state, "linkedin")
+        from auth_service import auth_service
+        if await auth_service.is_guest_user_id(user_id):
+            raise HTTPException(status_code=403, detail="Guest accounts can't connect social accounts. Sign in with a real account to connect LinkedIn.")
+
         # 1️⃣ Exchange code for tokens
         token_data = exchange_linkedin_code(code)
         access_token = token_data.get("access_token")
@@ -1915,7 +1928,7 @@ async def linkedin_callback(code: Optional[str] = None, state: Optional[str] = N
 #
 # Save Selected Page
 @router.post("/facebook/select-page")
-async def select_facebook_page(payload: Dict[str, str]):
+async def select_facebook_page(payload: Dict[str, str], current_user = Depends(get_non_guest_user_dependency)):
     """
     Save selected Facebook page for a specific user
     Example payload:
@@ -1932,9 +1945,9 @@ async def select_facebook_page(payload: Dict[str, str]):
     if not user_id or not page_id or not page_access_token:
         raise HTTPException(status_code=400, detail="Missing user_id, page_id, or page_access_token")
 
-    from auth_service import auth_service
-    if await auth_service.is_guest_user_id(user_id):
-        raise HTTPException(status_code=403, detail="Guest accounts can't connect accounts or publish posts. Create a free account to do that.")
+    # The account being saved must belong to the authenticated caller
+    if str(current_user.id) != str(user_id):
+        raise HTTPException(status_code=403, detail="You can only connect accounts to your own user profile.")
 
     env_manager.save_facebook_page(user_id, page_id, page_access_token, expires_in=60*60*24*60)  # example 60 days
  
@@ -1950,7 +1963,7 @@ async def select_facebook_page(payload: Dict[str, str]):
  
  
 @router.post("/reddit/select-account")
-async def select_reddit_account(payload: Dict[str, str]):
+async def select_reddit_account(payload: Dict[str, str], current_user = Depends(get_non_guest_user_dependency)):
     """
     Save selected Reddit account for a user
     Example payload:
@@ -1967,9 +1980,9 @@ async def select_reddit_account(payload: Dict[str, str]):
     if not user_id or not reddit_user_id or not reddit_username:
         raise HTTPException(status_code=400, detail="Missing user_id, reddit_user_id, or reddit_username")
 
-    from auth_service import auth_service
-    if await auth_service.is_guest_user_id(user_id):
-        raise HTTPException(status_code=403, detail="Guest accounts can't connect accounts or publish posts. Create a free account to do that.")
+    # The account being saved must belong to the authenticated caller
+    if str(current_user.id) != str(user_id):
+        raise HTTPException(status_code=403, detail="You can only connect accounts to your own user profile.")
 
     # Test connection
     test_result = await test_reddit_connection(user_id)
@@ -1981,7 +1994,7 @@ async def select_reddit_account(payload: Dict[str, str]):
     }
 
 @router.post("/instagram/select-account")
-async def select_instagram_account(payload: Dict[str, str]):
+async def select_instagram_account(payload: Dict[str, str], current_user = Depends(get_non_guest_user_dependency)):
     """
     Save Instagram account credentials (STATIC FLOW - manual entry)
     
@@ -2008,9 +2021,9 @@ async def select_instagram_account(payload: Dict[str, str]):
     if not user_id or not account_id or not access_token:
         raise HTTPException(status_code=400, detail="Missing user_id, account_id, or access_token")
 
-    from auth_service import auth_service
-    if await auth_service.is_guest_user_id(user_id):
-        raise HTTPException(status_code=403, detail="Guest accounts can't connect accounts or publish posts. Create a free account to do that.")
+    # The account being saved must belong to the authenticated caller
+    if str(current_user.id) != str(user_id):
+        raise HTTPException(status_code=403, detail="You can only connect accounts to your own user profile.")
 
     try:
         # Verify the credentials by testing the Instagram Graph API

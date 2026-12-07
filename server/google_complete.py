@@ -19,28 +19,87 @@ from PIL import Image
 router = APIRouter()
 
 
-async def _reject_guest(authorization: Optional[str] = None) -> None:
-    """Block guest users from actions on the owner's Google account.
+async def _require_non_guest_user(authorization: Optional[str] = None):
+    """Require a valid login from a non-guest user.
 
-    These endpoints use one shared token file rather than per-user auth, so
-    the check only applies when the caller sends a Bearer token (the
-    frontend always does when signed in). Requests without a token keep
-    their existing behaviour.
+    These endpoints act on one shared Google token file, so they must never
+    run for anonymous callers or guests: previously a missing Authorization
+    header silently passed, letting anyone disconnect Google or write to the
+    connected calendar/drive.
     """
-    if not authorization:
-        return
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Authentication required")
     from auth_service import auth_service
-    await auth_service.reject_guest_token(authorization)
+    user = await auth_service.get_current_user(authorization.replace("Bearer ", ""))
+    auth_service.require_non_guest(user)
+    return user
+
+
+# --- Signed OAuth state for the Google connect flow ---------------------------
+import jwt as _jwt
+
+_GOOGLE_STATE_TTL = 600  # seconds
+
+
+def _make_google_state(user_id) -> str:
+    import secrets as _secrets
+    from auth_service import auth_service
+    now = int(time.time())
+    payload = {
+        "sub": str(user_id),
+        "purpose": "google_connect",
+        "nonce": _secrets.token_urlsafe(16),
+        "iat": now,
+        "exp": now + _GOOGLE_STATE_TTL,
+    }
+    return _jwt.encode(payload, auth_service.jwt_secret, algorithm="HS256")
+
+
+def _verify_google_state(state: Optional[str]) -> str:
+    from auth_service import auth_service
+    if not state:
+        raise HTTPException(status_code=400, detail="Missing state parameter. Please reconnect Google.")
+    try:
+        payload = _jwt.decode(state, auth_service.jwt_secret, algorithms=["HS256"])
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid or expired connection link. Please reconnect Google.")
+    if payload.get("purpose") != "google_connect" or not payload.get("sub"):
+        raise HTTPException(status_code=400, detail="Invalid state parameter. Please reconnect Google.")
+    return str(payload["sub"])
+
+
+def _assert_public_http_url(url: str) -> None:
+    """SSRF guard: only http(s) URLs resolving to public addresses."""
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="Invalid image URL")
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, None)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Could not resolve image URL host")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            raise HTTPException(status_code=400, detail="Image URL host is not allowed")
 
 # This is the file that will store the user's access and refresh tokens.
 # It is created automatically when the authorization flow completes for the first
 # time.
 TOKEN_FILE = 'token.json'
-SCOPES = ['https://www.googleapis.com/auth/drive.metadata.readonly', 
-          'https://www.googleapis.com/auth/drive', 
-          'https://www.googleapis.com/auth/analytics.readonly', 
+# Scopes accepted when loading an existing token file (historical grants).
+SCOPES = ['https://www.googleapis.com/auth/drive.metadata.readonly',
+          'https://www.googleapis.com/auth/drive',
+          'https://www.googleapis.com/auth/analytics.readonly',
           'https://mail.google.com/',
           'https://www.googleapis.com/auth/calendar']
+# Scopes requested for NEW connections: only what the app uses (Drive +
+# Calendar). Full-mail and analytics scopes were previously requested but
+# never used.
+REQUESTED_SCOPES = ['https://www.googleapis.com/auth/drive',
+                    'https://www.googleapis.com/auth/calendar']
 
 def get_google_flow():
     """
@@ -146,20 +205,41 @@ def get_google_flow():
     print("Using GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET from environment for Google OAuth")
     flow = Flow.from_client_config(
         client_config,
-        scopes=SCOPES,
+        scopes=REQUESTED_SCOPES,
         redirect_uri=redirect_uri,
     )
     return flow
 
-@router.get("/google/connect")
-async def connect_google(flow: Flow = Depends(get_google_flow)):
-    print("Connecting to Google...")
-    authorization_url, state = flow.authorization_url(
+@router.post("/google/connect-url")
+async def google_connect_url(authorization: Optional[str] = Header(None)):
+    """Return a Google authorization URL bound to the signed-in user.
+
+    The frontend opens the returned URL in a popup; the signed `state`
+    proves the callback belongs to the user who started the flow.
+    Auth is checked before building the flow so anonymous callers get 401,
+    not backend configuration errors.
+    """
+    user = await _require_non_guest_user(authorization)
+    flow = get_google_flow()
+    authorization_url, _state = flow.authorization_url(
         access_type='offline',
         include_granted_scopes='true',
-        prompt='consent'
+        prompt='consent',
+        state=_make_google_state(user.id),
     )
-    print(f"Redirecting to: {authorization_url}")
+    return {"authorization_url": authorization_url}
+
+
+@router.get("/google/connect")
+async def connect_google(authorization: Optional[str] = Header(None)):
+    user = await _require_non_guest_user(authorization)
+    flow = get_google_flow()
+    authorization_url, _state = flow.authorization_url(
+        access_type='offline',
+        include_granted_scopes='true',
+        prompt='consent',
+        state=_make_google_state(user.id),
+    )
     return RedirectResponse(authorization_url)
 
 # Callback endpoint for Google OAuth.
@@ -168,9 +248,15 @@ async def connect_google(flow: Flow = Depends(get_google_flow)):
 #   - /oauth/callback                  (legacy)
 @router.get("/socialanywhere/oauth/callback")
 @router.get("/oauth/callback")
-async def google_callback(code: str, request: FastAPIRequest, flow: Flow = Depends(get_google_flow)):
-    print("Received callback from Google.")
-    print(f"Code: {code}")
+async def google_callback(code: str, request: FastAPIRequest, state: Optional[str] = None):
+    # The signed state proves this callback belongs to the signed-in,
+    # non-guest user who started the connect flow. Verify it before
+    # building the flow or exchanging the code.
+    user_id = _verify_google_state(state)
+    from auth_service import auth_service
+    if await auth_service.is_guest_user_id(user_id):
+        raise HTTPException(status_code=403, detail="Guests cannot connect Google accounts.")
+    flow = get_google_flow()
     try:
         flow.fetch_token(code=code)
         credentials = flow.credentials
@@ -300,7 +386,8 @@ async def google_callback(code: str, request: FastAPIRequest, flow: Flow = Depen
     return RedirectResponse(url=redirect_url)
 
 @router.get("/google/status")
-async def get_google_status():
+async def get_google_status(authorization: Optional[str] = Header(None)):
+    await _require_non_guest_user(authorization)
     """Report whether Google is actually connected.
     We validate token.json contents (must be a file with a refresh_token),
     not just existence, to avoid false positives.
@@ -324,7 +411,7 @@ async def get_google_status():
 @router.post("/google/disconnect")
 async def disconnect_google(authorization: Optional[str] = Header(None)):
     """Remove token.json to fully disconnect Google account."""
-    await _reject_guest(authorization)
+    await _require_non_guest_user(authorization)
     try:
         if os.path.exists(TOKEN_FILE):
             if os.path.isdir(TOKEN_FILE):
@@ -449,7 +536,7 @@ class Campaign(BaseModel):
 
 @router.post("/google-drive/save-campaign")
 async def save_campaign_to_drive(campaign: Campaign, drive_service = Depends(lambda: get_google_service('drive', 'v3')), authorization: Optional[str] = Header(None)):
-    await _reject_guest(authorization)
+    await _require_non_guest_user(authorization)
     print("Saving campaign to drive...")
     try:
         image_file_id = None
@@ -458,32 +545,46 @@ async def save_campaign_to_drive(campaign: Campaign, drive_service = Depends(lam
             
             # Handle local vs remote image URLs
             try:
+                def _public_file_path(rel_name: str) -> str:
+                    # Contain local reads inside the public directory
+                    root = os.path.realpath('public')
+                    candidate = os.path.realpath(os.path.join(root, rel_name.lstrip('/')))
+                    if os.path.commonpath([root, candidate]) != root:
+                        raise HTTPException(status_code=400, detail="Invalid image path")
+                    return candidate
+
                 if campaign.imageUrl.startswith('/public/'):
                     # Local file path
-                    local_path = campaign.imageUrl.replace('/public/', 'public/')
-                    print(f"Reading local image file: {local_path}")
-                    
+                    local_path = _public_file_path(campaign.imageUrl[len('/public/'):])
+
                     if not os.path.exists(local_path):
                         raise FileNotFoundError(f"Local image file not found: {local_path}")
-                    
+
                     image = Image.open(local_path)
                 elif campaign.imageUrl.startswith('http://localhost:') or campaign.imageUrl.startswith('http://127.0.0.1:'):
                     # Local server URL - convert to file path
                     # Extract the filename from the URL, should work for both placeholder and generated images
                     filename = campaign.imageUrl.split('/')[-1]
-                    local_path = f'public/{filename}'
-                    print(f"Converting localhost URL to local path: {local_path}")
-                    
+                    local_path = _public_file_path(filename)
+
                     if not os.path.exists(local_path):
                         raise FileNotFoundError(f"Local image file not found: {local_path}")
-                    
+
                     image = Image.open(local_path)
                 else:
-                    # Remote URL - download with timeout
-                    print(f"Downloading remote image: {campaign.imageUrl}")
+                    # Remote URL - SSRF-guarded download with a size cap
+                    _assert_public_http_url(campaign.imageUrl)
                     response = requests.get(campaign.imageUrl, stream=True, timeout=30)
                     response.raise_for_status()
-                    image = Image.open(response.raw)
+                    _buf = io.BytesIO()
+                    _total = 0
+                    for _chunk in response.iter_content(chunk_size=65536):
+                        _total += len(_chunk)
+                        if _total > 10 * 1024 * 1024:
+                            raise HTTPException(status_code=413, detail="Remote image too large (max 10 MB)")
+                        _buf.write(_chunk)
+                    _buf.seek(0)
+                    image = Image.open(_buf)
                 
                 print("Converting image to JPEG...")
                 
@@ -610,7 +711,7 @@ async def save_campaign_to_drive(campaign: Campaign, drive_service = Depends(lam
 
 @router.post("/google-calendar/create-event")
 async def create_calendar_event(campaign: Campaign, calendar_service = Depends(lambda: get_google_service('calendar', 'v3')), authorization: Optional[str] = Header(None)):
-    await _reject_guest(authorization)
+    await _require_non_guest_user(authorization)
     print("Creating calendar event...")
     if not campaign.scheduledAt:
         raise HTTPException(
@@ -679,7 +780,7 @@ class BatchCalendarRequest(BaseModel):
 
 @router.post("/google-calendar/create-batch-events")
 async def create_batch_calendar_events(request: BatchCalendarRequest, calendar_service = Depends(lambda: get_google_service('calendar', 'v3')), authorization: Optional[str] = Header(None)):
-    await _reject_guest(authorization)
+    await _require_non_guest_user(authorization)
     print(f"Creating batch calendar events for {len(request.campaigns)} campaigns...")
     
     if not request.campaigns:
@@ -769,7 +870,8 @@ async def create_batch_calendar_events(request: BatchCalendarRequest, calendar_s
     }
 
 @router.get("/google-calendar/upcoming-events")
-async def get_upcoming_events(calendar_service = Depends(lambda: get_google_service('calendar', 'v3'))):
+async def get_upcoming_events(calendar_service = Depends(lambda: get_google_service('calendar', 'v3')), authorization: Optional[str] = Header(None)):
+    await _require_non_guest_user(authorization)
     """Get upcoming calendar events for the next 30 days"""
     try:
         now = datetime.utcnow()

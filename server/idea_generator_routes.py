@@ -10,7 +10,7 @@ import os
 import json
 import hashlib
 from datetime import datetime
-from auth_routes import get_current_user_dependency
+from auth_routes import get_current_user_dependency, get_non_guest_user_dependency
 from idea_generator_service import IdeaGeneratorService
 
 router = APIRouter(prefix="/api/idea-generator", tags=["idea-generator"])
@@ -177,32 +177,55 @@ async def get_idea_details(
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+_ALLOWED_FILE_TYPES = {"brand_assets", "competitor_assets", "trend_data"}
+_ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".txt", ".csv", ".json", ".md"}
+_MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+_MAX_UPLOAD_FILES = 10
+
+
 @router.post("/upload-files")
 async def upload_idea_files(
     files: List[UploadFile] = File(...),
     file_type: str = "brand_assets",  # brand_assets, competitor_assets, trend_data
-    current_user = Depends(get_current_user_dependency)
+    current_user = Depends(get_non_guest_user_dependency)
 ):
     """
     Upload files for idea generation (brand assets, competitor assets, trend data)
     """
+    import re as _re
+    if file_type not in _ALLOWED_FILE_TYPES:
+        raise HTTPException(status_code=400, detail="Invalid file_type")
+    if len(files) > _MAX_UPLOAD_FILES:
+        raise HTTPException(status_code=400, detail=f"Too many files (max {_MAX_UPLOAD_FILES})")
     try:
         uploaded_files = []
-        
-        # Create user-specific upload directory
+
+        # Create user-specific upload directory (file_type is allowlisted above)
         upload_dir = f"public/idea_generator/{current_user.id}/{file_type}"
         os.makedirs(upload_dir, exist_ok=True)
-        
+
         for file in files:
+            # Sanitize the client-supplied filename: basename only, safe
+            # characters, allowlisted extension (blocks traversal + active
+            # content such as HTML/SVG being served from /public)
+            raw_name = os.path.basename(file.filename or "upload")
+            stem, ext = os.path.splitext(raw_name)
+            ext = ext.lower()
+            if ext not in _ALLOWED_EXTENSIONS:
+                raise HTTPException(status_code=400, detail=f"File type not allowed: {ext or '(none)'}")
+            safe_stem = _re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._") or "upload"
+
             # Generate unique filename
             timestamp = int(datetime.now().timestamp())
-            file_hash = hashlib.md5(f"{file.filename}_{timestamp}".encode()).hexdigest()[:8]
-            filename = f"{file_hash}_{file.filename}"
+            file_hash = hashlib.md5(f"{raw_name}_{timestamp}".encode()).hexdigest()[:8]
+            filename = f"{file_hash}_{safe_stem}{ext}"
             file_path = os.path.join(upload_dir, filename)
-            
-            # Save file
+
+            # Save file (size-capped)
+            content = await file.read()
+            if len(content) > _MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
             with open(file_path, "wb") as buffer:
-                content = await file.read()
                 buffer.write(content)
             
             uploaded_files.append({
@@ -219,6 +242,8 @@ async def upload_idea_files(
             "message": f"Successfully uploaded {len(uploaded_files)} files"
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"❌ File upload error: {str(e)}")
         raise HTTPException(status_code=500, detail=f"File upload failed: {str(e)}")

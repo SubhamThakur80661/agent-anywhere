@@ -68,22 +68,48 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"❌ Database shutdown failed: {e}")
 
+# CORS: explicit origin allowlist (comma-separated CORS_ORIGINS env overrides).
+# Auth uses Bearer tokens, not cookies, so credentials stay disabled.
+_DEFAULT_CORS_ORIGINS = [
+    "https://agent-anywhere.vercel.app",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:3000",
+]
+CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()] or _DEFAULT_CORS_ORIGINS
+_DEBUG = os.getenv("DEBUG", "false").lower() == "true"
+_DOCS_KWARGS = {} if _DEBUG else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+
+
+def _add_security_headers(app: FastAPI) -> None:
+    @app.middleware("http")
+    async def _security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        return response
+
+
 # Create main application
 main_app = FastAPI(
     title="Instagram Post Generator API",
     description="Generate Instagram posts with AI",
     version="3.0.0",
-    lifespan=lifespan
+    lifespan=lifespan,
+    **_DOCS_KWARGS
 )
 
-# CORS middleware - use same origins as root app
+# CORS middleware - explicit allowlist shared with the root app
 main_app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Allow all for sub-app, root app handles specific origins
-    allow_credentials=False,  # Must be False when using "*"
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
+_add_security_headers(main_app)
 
 # Mount static files directory (only when the build output exists — the
 # backend also runs standalone, e.g. on Render, where no frontend is bundled)
@@ -97,16 +123,17 @@ if os.path.isdir("public"):
     main_app.mount("/public", StaticFiles(directory="public"), name="public")
 
 # Create root app and mount main app at /socialanywhere
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(lifespan=lifespan, **_DOCS_KWARGS)
 
-# Add CORS middleware to root app - ALLOW ALL ORIGINS for now
+# Add CORS middleware to root app - explicit allowlist
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,  # Must be False when using "*"
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
+_add_security_headers(app)
 
 
 # Simple root endpoint for testing (health check is defined later in the file)
@@ -311,15 +338,12 @@ async def serve_public_file(filename: str):
     decoded_filename = urllib.parse.unquote(filename)
     print(f"🔍 Decoded filename: {decoded_filename}")
     
-    # Construct the file path
-    file_path = os.path.join("public", decoded_filename)
-    if not os.path.exists(file_path):
-        # Try without leading slash
-        file_path = os.path.join("public", decoded_filename.lstrip("/"))
-    
-    if not os.path.exists(file_path):
-        # Try original filename
-        file_path = os.path.join("public", filename)
+    # Resolve inside the public directory only; reject traversal/absolute paths
+    public_root = os.path.realpath("public")
+    candidate = os.path.realpath(os.path.join(public_root, decoded_filename.lstrip("/")))
+    if os.path.commonpath([public_root, candidate]) != public_root:
+        raise HTTPException(status_code=404, detail="File not found")
+    file_path = candidate
     
     print(f"🔍 Looking for file at: {file_path}")
     
@@ -1292,12 +1316,6 @@ async def health():
     return {
         "status": "healthy",
         "timestamp": datetime.now().isoformat(),
-        "services": {
-            "groq_configured": bool(GROQ_API_KEY),
-            "chatgpt_configured": bool(CHATGPT_API_KEY),
-            "stability_configured": bool(STABILITY_API_KEY),
-            "nano_banana_configured": bool(PIAPI_API_KEY),
-        },
     }
 
 
@@ -1438,7 +1456,7 @@ async def generate_post(request: PostRequest, current_user = Depends(get_current
 
 
 @main_app.post("/generate-caption", response_model=PostResponse)
-async def generate_caption_endpoint(request: PostRequest):
+async def generate_caption_endpoint(request: PostRequest, current_user = Depends(get_current_user_dependency)):
     """Generate only Instagram caption"""
     try:
         if not request.description or len(request.description.strip()) < 3:
@@ -1567,7 +1585,7 @@ class UploadImageRequest(BaseModel):
     description: Optional[str] = "custom_image"
 
 @main_app.post("/upload-custom-image")
-async def upload_custom_image(request: UploadImageRequest, current_user = Depends(get_current_user_dependency)):
+async def upload_custom_image(request: UploadImageRequest, current_user = Depends(get_non_guest_user_dependency)):
     """Upload and save a custom image from data URL"""
     try:
         print(f"🔍 Upload custom image called by user: {current_user.id if current_user else 'None'}")
@@ -1580,16 +1598,33 @@ async def upload_custom_image(request: UploadImageRequest, current_user = Depend
                 status_code=400, detail="Invalid data URL. Must be a valid image data URL."
             )
         
-        # Parse data URL
+        # Parse data URL (cap size before decoding: ~10 MB decoded max)
+        if len(data_url) > 14_000_000:
+            raise HTTPException(status_code=413, detail="Image too large (max 10 MB)")
         try:
             header, data = data_url.split(',', 1)
             # Extract image format from header (e.g., "data:image/jpeg;base64")
-            format_part = header.split(';')[0].split('/')[-1]
+            format_part = header.split(';')[0].split('/')[-1].lower()
             if format_part not in ['jpeg', 'jpg', 'png', 'gif', 'webp']:
-                format_part = 'png'  # Default to PNG
-            
+                raise HTTPException(status_code=400, detail="Unsupported image format")
+
             # Decode base64 data
-            image_data = base64.b64decode(data)
+            image_data = base64.b64decode(data, validate=True)
+            if len(image_data) > 10 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="Image too large (max 10 MB)")
+
+            # Verify the payload really is an image of the claimed type
+            import io as _io
+            with Image.open(_io.BytesIO(image_data)) as _img:
+                detected = (_img.format or "").lower()
+                _img.verify()
+            _fmt_map = {"jpeg": "jpeg", "jpg": "jpeg", "png": "png", "gif": "gif", "webp": "webp"}
+            if _fmt_map.get(format_part) != detected:
+                raise HTTPException(status_code=400, detail="Image content does not match its declared format")
+            if format_part == "jpg":
+                format_part = "jpeg"
+        except HTTPException:
+            raise
         except Exception as e:
             raise HTTPException(
                 status_code=400, detail=f"Invalid data URL format: {str(e)}"

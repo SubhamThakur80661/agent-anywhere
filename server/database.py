@@ -16,10 +16,12 @@ import logging
 load_dotenv()
 
 # Database configuration
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql://postgres:password@localhost:5432/social_media_agent"
-)
+DATABASE_URL = os.getenv("DATABASE_URL", "")
+if not DATABASE_URL:
+    raise RuntimeError(
+        "DATABASE_URL environment variable must be set. "
+        "Refusing to start with a hardcoded fallback database URL."
+    )
 
 # For async operations
 # Neon (and other hosted Postgres) requires SSL, but the `databases`

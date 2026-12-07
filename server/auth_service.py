@@ -29,7 +29,12 @@ class AuthService:
     
     def __init__(self):
         self.google_client_id = os.getenv("GOOGLE_CLIENT_ID", "")
-        self.jwt_secret = os.getenv("JWT_SECRET", "your-super-secret-jwt-key-change-this-in-production")
+        self.jwt_secret = os.getenv("JWT_SECRET", "")
+        if len(self.jwt_secret) < 32 or "your-" in self.jwt_secret.lower() or "change" in self.jwt_secret.lower():
+            raise RuntimeError(
+                "JWT_SECRET environment variable must be set to a random value of at least 32 characters. "
+                "Refusing to start with a missing or placeholder secret."
+            )
         self.jwt_algorithm = "HS256"
         self.jwt_expiration_hours = 24 * 7  # 7 days
         # Password hashing context
